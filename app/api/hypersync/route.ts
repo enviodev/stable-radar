@@ -24,6 +24,10 @@ const MIN_POLL_INTERVAL_MS = 2000;
 // When a visitor has already seen a newer block than the feed covers, poll
 // sooner so new transfers still appear promptly.
 const BEHIND_POLL_INTERVAL_MS = 1000;
+// After a failed poll (for example a HyperSync 429), wait before retrying and
+// keep serving what the feed already has.
+const BACKOFF_BASE_MS = 2000;
+const BACKOFF_MAX_MS = 30000;
 const MAX_BUFFERED_TRANSFERS = 500;
 const MAX_SEEN_HASHES = 10000;
 
@@ -36,6 +40,8 @@ interface Feed {
   seen: Set<string>;
   polledAt: number;
   polling: Promise<void> | null;
+  failures: number;
+  retryAt: number;
 }
 
 const feeds = new Map<number, Feed>();
@@ -43,7 +49,16 @@ const feeds = new Map<number, Feed>();
 function feedFor(chainId: number): Feed {
   let feed = feeds.get(chainId);
   if (!feed) {
-    feed = { cursor: 0, transfers: [], total: 0, seen: new Set(), polledAt: 0, polling: null };
+    feed = {
+      cursor: 0,
+      transfers: [],
+      total: 0,
+      seen: new Set(),
+      polledAt: 0,
+      polling: null,
+      failures: 0,
+      retryAt: 0,
+    };
     feeds.set(chainId, feed);
   }
   return feed;
@@ -152,20 +167,45 @@ async function poll(chain: ChainConfig, feed: Feed): Promise<void> {
   }
 }
 
-/** Polls HyperSync for this chain unless the feed is fresh; concurrent callers share one poll. */
+/**
+ * Polls HyperSync for this chain unless the feed is fresh; concurrent callers
+ * share one poll. Throws only if the feed has never loaded; otherwise a failed
+ * poll backs off and callers get the transfers already buffered.
+ */
 async function refresh(chain: ChainConfig, seenHeight: number | null): Promise<Feed> {
   const feed = feedFor(chain.chainId);
   const behind = seenHeight !== null && feed.cursor > 0 && seenHeight >= feed.cursor;
   const interval = behind ? BEHIND_POLL_INTERVAL_MS : MIN_POLL_INTERVAL_MS;
+  const now = Date.now();
 
-  if (!feed.polling && Date.now() - feed.polledAt >= interval) {
-    feed.polling = poll(chain, feed).finally(() => {
-      feed.polledAt = Date.now();
-      feed.polling = null;
-    });
+  if (!feed.polling && now >= feed.retryAt && now - feed.polledAt >= interval) {
+    feed.polling = poll(chain, feed)
+      .then(
+        () => {
+          feed.failures = 0;
+        },
+        (error: unknown) => {
+          feed.failures += 1;
+          feed.retryAt =
+            Date.now() + Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** (feed.failures - 1));
+          console.error(`[${chain.name}] Hypersync poll failed (attempt ${feed.failures}):`, error);
+          throw error;
+        }
+      )
+      .finally(() => {
+        feed.polledAt = Date.now();
+        feed.polling = null;
+      });
   }
   if (feed.polling) {
-    await feed.polling;
+    try {
+      await feed.polling;
+    } catch (error) {
+      if (!feed.cursor) throw error;
+    }
+  }
+  if (!feed.cursor) {
+    throw new Error('Feed not loaded yet');
   }
   return feed;
 }
@@ -208,8 +248,8 @@ export async function GET(request: NextRequest) {
   let feed: Feed;
   try {
     feed = await refresh(chain, seenHeight);
-  } catch (error) {
-    console.error(`[${chain.name}] Hypersync error:`, error);
+  } catch {
+    // Already logged once per failed poll in refresh().
     return NextResponse.json(
       { error: 'Upstream unavailable', chain: chain.name, chainId: chain.chainId },
       { status: 502 }
