@@ -18,10 +18,12 @@ const TRANSFER_EVENT_ABI = {
 // from it with a block cursor, so the number of visitors no longer multiplies
 // HyperSync queries, and concurrent visitors no longer take transfers from
 // each other through a shared "last seen" block.
-const MIN_POLL_INTERVAL_MS = 1000;
+// At most one HyperSync query per chain per second per instance, however many
+// visitors there are (previously each visitor polled up to twice a second).
+const MIN_POLL_INTERVAL_MS = 2000;
 // When a visitor has already seen a newer block than the feed covers, poll
 // sooner so new transfers still appear promptly.
-const BEHIND_POLL_INTERVAL_MS = 250;
+const BEHIND_POLL_INTERVAL_MS = 1000;
 const MAX_BUFFERED_TRANSFERS = 500;
 const MAX_SEEN_HASHES = 10000;
 
