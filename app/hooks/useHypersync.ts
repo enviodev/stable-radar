@@ -22,6 +22,8 @@ export function useHypersync(chainIds: number[]) {
   const intervalRefs = useRef<NodeJS.Timeout[]>([]);
   const initializedRef = useRef(false);
   const lastHeightRef = useRef<Record<number, number>>({});
+  // Server-side feed cursor per chain: ask only for transfers we haven't seen.
+  const cursorRef = useRef<Record<number, number>>({});
 
   useEffect(() => {
     // Prevent double initialization in React StrictMode
@@ -61,7 +63,10 @@ export function useHypersync(chainIds: number[]) {
     // Function to fetch transaction data for a specific chain
     const fetchChainData = async (chainId: number) => {
       try {
-        const response = await fetch(`/api/hypersync?chainId=${chainId}`);
+        const params = new URLSearchParams({ chainId: String(chainId) });
+        if (cursorRef.current[chainId]) params.set('after', String(cursorRef.current[chainId]));
+        if (lastHeightRef.current[chainId]) params.set('height', String(lastHeightRef.current[chainId]));
+        const response = await fetch(`/api/hypersync?${params}`);
         
         if (!response.ok) {
           const errorText = await response.text();
@@ -80,6 +85,9 @@ export function useHypersync(chainIds: number[]) {
 
         // Clear error on success
         setError(null);
+        if (typeof data.cursor === 'number') {
+          cursorRef.current[chainId] = data.cursor;
+        }
 
         setChainData((prev) => {
           const existing = prev[chainId] || { chainId, transactions: [], totalCount: 0 };
