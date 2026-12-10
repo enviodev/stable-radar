@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { decodeEventLog } from 'viem';
-import { CHAINS, HypersyncResponse, TransactionData } from '@/app/types/chains';
+import { CHAINS, ChainConfig, HypersyncResponse, TransactionData } from '@/app/types/chains';
+import { clientIp, rateLimit } from '@/app/lib/rate-limit';
 
 // ERC20 Transfer event ABI
 const TRANSFER_EVENT_ABI = {
@@ -13,31 +14,181 @@ const TRANSFER_EVENT_ABI = {
   ],
 } as const;
 
-// Store last seen block for each chain
-const lastSeenBlocks: Record<number, number> = {};
+// One shared feed per chain, polled on behalf of every visitor. Visitors read
+// from it with a block cursor, so the number of visitors no longer multiplies
+// HyperSync queries, and concurrent visitors no longer take transfers from
+// each other through a shared "last seen" block.
+const MIN_POLL_INTERVAL_MS = 1000;
+// When a visitor has already seen a newer block than the feed covers, poll
+// sooner so new transfers still appear promptly.
+const BEHIND_POLL_INTERVAL_MS = 250;
+const MAX_BUFFERED_TRANSFERS = 500;
+const MAX_SEEN_HASHES = 10000;
 
-// Store seen transaction hashes for deduplication (per chain)
-const seenTransactions: Record<number, Set<string>> = {};
+interface Feed {
+  /** Next block to query; everything below it has been fetched. 0 = not started. */
+  cursor: number;
+  /** Recent transfers, oldest first. */
+  transfers: TransactionData[];
+  total: number;
+  seen: Set<string>;
+  polledAt: number;
+  polling: Promise<void> | null;
+}
 
-// Initialize seen transactions sets
-Object.values(CHAINS).forEach((chain) => {
-  seenTransactions[chain.chainId] = new Set();
-  lastSeenBlocks[chain.chainId] = 0;
-});
+const feeds = new Map<number, Feed>();
 
-// Clean up old transaction hashes periodically (keep last 10000 per chain)
-function cleanupSeenTransactions(chainId: number) {
-  const seen = seenTransactions[chainId];
-  if (seen.size > 10000) {
-    const arr = Array.from(seen);
-    seenTransactions[chainId] = new Set(arr.slice(-5000));
+function feedFor(chainId: number): Feed {
+  let feed = feeds.get(chainId);
+  if (!feed) {
+    feed = { cursor: 0, transfers: [], total: 0, seen: new Set(), polledAt: 0, polling: null };
+    feeds.set(chainId, feed);
+  }
+  return feed;
+}
+
+function hypersyncHeaders(): Record<string, string> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  // HyperSync requires an API token. It is only ever sent server-side.
+  const apiKey = process.env.HYPERSYNC_API_KEY;
+  if (apiKey) {
+    headers['Authorization'] = `Bearer ${apiKey}`;
+  }
+  return headers;
+}
+
+async function poll(chain: ChainConfig, feed: Feed): Promise<void> {
+  if (!feed.cursor) {
+    // Start just behind the current height so the radar shows live activity.
+    const heightResponse = await fetch(`${chain.hypersyncUrl}/height`, {
+      method: 'GET',
+      headers: hypersyncHeaders(),
+    });
+    if (!heightResponse.ok) {
+      throw new Error(`Height query failed: ${heightResponse.status}`);
+    }
+    const heightData = await heightResponse.json();
+    if (!heightData.height) {
+      throw new Error('Height query returned no height');
+    }
+    feed.cursor = Math.max(1, heightData.height - 10);
+  }
+
+  const queryPayload = {
+    from_block: feed.cursor,
+    to_block: feed.cursor + 10000, // Limit range
+    logs: [
+      {
+        address: [chain.usdcAddress.toLowerCase()],
+        topics: [['0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef']],
+      },
+    ],
+    field_selection: {
+      block: ['timestamp'],
+      transaction: ['block_hash', 'from', 'to', 'value', 'status', 'chain_id'],
+      log: ['address', 'topic0', 'topic1', 'topic2', 'topic3', 'transaction_hash', 'block_number', 'data'],
+    },
+  };
+
+  const response = await fetch(`${chain.hypersyncUrl}/query`, {
+    method: 'POST',
+    headers: hypersyncHeaders(),
+    body: JSON.stringify(queryPayload),
+  });
+  if (!response.ok) {
+    throw new Error(`Hypersync query failed: ${response.status} - ${await response.text()}`);
+  }
+
+  const data: HypersyncResponse = await response.json();
+
+  for (const item of data.data) {
+    for (const log of item.logs) {
+      // One blip per transaction, as before.
+      if (feed.seen.has(log.transaction_hash)) {
+        continue;
+      }
+
+      try {
+        // The value is in the data field (non-indexed parameter)
+        const decoded = decodeEventLog({
+          abi: [TRANSFER_EVENT_ABI],
+          data: (log.data || '0x') as `0x${string}`,
+          topics: [log.topic0, log.topic1, log.topic2, log.topic3].filter(Boolean) as [
+            `0x${string}`,
+            ...`0x${string}`[],
+          ],
+        });
+
+        // Block timestamp, with the current time as fallback
+        const timestamp = item.blocks?.[0]?.timestamp;
+
+        feed.transfers.push({
+          transactionHash: log.transaction_hash,
+          blockNumber: log.block_number,
+          from: decoded.args.from,
+          to: decoded.args.to,
+          value: decoded.args.value.toString(), // BigInt is not JSON-serialisable
+          timestamp: typeof timestamp === 'number' ? timestamp * 1000 : Date.now(),
+          chainId: chain.chainId,
+        });
+        feed.seen.add(log.transaction_hash);
+        feed.total += 1;
+      } catch (error) {
+        console.error(`[${chain.name}] Error decoding log:`, error);
+      }
+    }
+  }
+
+  if (feed.transfers.length > MAX_BUFFERED_TRANSFERS) {
+    feed.transfers = feed.transfers.slice(-MAX_BUFFERED_TRANSFERS);
+  }
+  if (feed.seen.size > MAX_SEEN_HASHES) {
+    feed.seen = new Set(Array.from(feed.seen).slice(-MAX_SEEN_HASHES / 2));
+  }
+  if (data.next_block && data.next_block > feed.cursor) {
+    feed.cursor = data.next_block;
   }
 }
 
+/** Polls HyperSync for this chain unless the feed is fresh; concurrent callers share one poll. */
+async function refresh(chain: ChainConfig, seenHeight: number | null): Promise<Feed> {
+  const feed = feedFor(chain.chainId);
+  const behind = seenHeight !== null && feed.cursor > 0 && seenHeight >= feed.cursor;
+  const interval = behind ? BEHIND_POLL_INTERVAL_MS : MIN_POLL_INTERVAL_MS;
+
+  if (!feed.polling && Date.now() - feed.polledAt >= interval) {
+    feed.polling = poll(chain, feed).finally(() => {
+      feed.polledAt = Date.now();
+      feed.polling = null;
+    });
+  }
+  if (feed.polling) {
+    await feed.polling;
+  }
+  return feed;
+}
+
+function parseBlock(value: string | null): number | null {
+  if (value === null || !/^\d{1,12}$/.test(value)) return null;
+  return Number(value);
+}
+
+/**
+ * GET /api/hypersync?chainId=1[&after=<cursor>][&height=<seen height>]
+ * Returns transfers at or after `after` (the cursor from the previous
+ * response); without it, the last few blocks' transfers.
+ */
 export async function GET(request: NextRequest) {
+  const retryAfter = rateLimit(`${clientIp(request.headers)}:transfers`);
+  if (retryAfter > 0) {
+    return NextResponse.json(
+      { error: 'Too many requests' },
+      { status: 429, headers: { 'Retry-After': String(retryAfter) } }
+    );
+  }
+
   const searchParams = request.nextUrl.searchParams;
   const chainId = searchParams.get('chainId');
-  const debug = searchParams.get('debug') === 'true';
 
   if (!chainId) {
     return NextResponse.json({ error: 'Chain ID required' }, { status: 400 });
@@ -49,195 +200,32 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: 'Invalid chain ID' }, { status: 400 });
   }
 
-  const debugInfo: any = {
-    chain: chain.name,
-    chainId: chain.chainId,
-    usdcAddress: chain.usdcAddress,
-    hypersyncUrl: chain.hypersyncUrl,
-  };
+  const after = parseBlock(searchParams.get('after'));
+  const seenHeight = parseBlock(searchParams.get('height'));
 
+  let feed: Feed;
   try {
-    // Get the last block we queried, or query only the latest blocks on first run
-    let fromBlock = lastSeenBlocks[chain.chainId];
-    
-    // For the first query, get the CURRENT height from the height endpoint
-    if (!fromBlock) {
-      // Build headers with API key for height query
-      const heightHeaders: Record<string, string> = {
-        'Content-Type': 'application/json',
-      };
-      const apiKey = process.env.HYPERSYNC_API_KEY;
-      if (apiKey) {
-        heightHeaders['Authorization'] = `Bearer ${apiKey}`;
-      }
-      
-      // Use the dedicated height endpoint to get the current block height
-      const heightResponse = await fetch(`${chain.hypersyncUrl}/height`, {
-        method: 'GET',
-        headers: heightHeaders,
-      });
-      
-      if (heightResponse.ok) {
-        const heightData = await heightResponse.json();
-        if (heightData.height) {
-          // Start from current height - 10 blocks for safety (to catch very recent transfers)
-          fromBlock = Math.max(0, heightData.height - 10);
-          console.log(`[${chain.name}] Starting from block ${fromBlock} (current height: ${heightData.height})`);
-        }
-      } else {
-        const errorText = await heightResponse.text();
-        console.error(`[${chain.name}] Height query failed:`, heightResponse.status, errorText);
-      }
-      
-      // Fallback: if we still don't have a block, use 0
-      if (!fromBlock) {
-        fromBlock = 0;
-      }
-    }
+    feed = await refresh(chain, seenHeight);
+  } catch (error) {
+    console.error(`[${chain.name}] Hypersync error:`, error);
+    return NextResponse.json(
+      { error: 'Upstream unavailable', chain: chain.name, chainId: chain.chainId },
+      { status: 502 }
+    );
+  }
 
-    const queryPayload = {
-      from_block: fromBlock,
-      to_block: fromBlock + 10000, // Limit range
-      logs: [
-        {
-          address: [chain.usdcAddress.toLowerCase()],
-          topics: [['0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef']],
-        },
-      ],
-      field_selection: {
-        block: ['timestamp'],
-        transaction: ['block_hash', 'from', 'to', 'value', 'status', 'chain_id'],
-        log: ['address', 'topic0', 'topic1', 'topic2', 'topic3', 'transaction_hash', 'block_number', 'data'],
-      },
-    };
+  const from = after ?? Math.max(0, feed.cursor - 10);
+  const transactions = feed.transfers.filter((t) => t.blockNumber >= from);
 
-    debugInfo.fromBlock = fromBlock;
-    debugInfo.queryPayload = queryPayload;
-
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-    };
-
-    // Add API key - REQUIRED from November 3, 2025
-    const apiKey = process.env.HYPERSYNC_API_KEY;
-    if (apiKey) {
-      headers['Authorization'] = `Bearer ${apiKey}`;
-      debugInfo.hasApiKey = true;
-    } else {
-      debugInfo.hasApiKey = false;
-      console.warn(`[${chain.name}] WARNING: No API key found. HyperSync requires API tokens from November 3, 2025.`);
-    }
-
-    console.log(`[${chain.name}] Querying from block ${fromBlock}...`);
-    
-    const response = await fetch(`${chain.hypersyncUrl}/query`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(queryPayload),
-    });
-
-    debugInfo.responseStatus = response.status;
-    debugInfo.responseOk = response.ok;
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      debugInfo.errorResponse = errorText;
-      console.error(`[${chain.name}] Hypersync query failed:`, response.status, errorText);
-      throw new Error(`Hypersync query failed: ${response.status} - ${errorText}`);
-    }
-
-    const data: HypersyncResponse = await response.json();
-
-    debugInfo.archiveHeight = data.archive_height;
-    debugInfo.nextBlock = data.next_block;
-    debugInfo.dataItems = data.data?.length || 0;
-    debugInfo.totalLogs = data.data?.reduce((acc, item) => acc + item.logs.length, 0) || 0;
-
-    console.log(`[${chain.name}] Response: ${debugInfo.dataItems} items, ${debugInfo.totalLogs} logs, next_block: ${data.next_block}, archive_height: ${data.archive_height}`);
-
-    // Update last seen block
-    if (data.next_block) {
-      lastSeenBlocks[chain.chainId] = data.next_block;
-    } else if (data.archive_height && !lastSeenBlocks[chain.chainId]) {
-      // On first query, set to current archive height
-      lastSeenBlocks[chain.chainId] = data.archive_height;
-    }
-
-    // Process and deduplicate transactions
-    const transactions: TransactionData[] = [];
-    const seen = seenTransactions[chain.chainId];
-
-    for (const item of data.data) {
-      for (let i = 0; i < item.logs.length; i++) {
-        const log = item.logs[i];
-        
-        // Skip if we've already seen this transaction
-        if (seen.has(log.transaction_hash)) {
-          continue;
-        }
-
-        try {
-          // Decode the transfer event to get the value
-          // The topics are: topic0 (event signature), topic1 (from), topic2 (to)
-          // The value is in the data field (non-indexed parameter)
-          const decoded = decodeEventLog({
-            abi: [TRANSFER_EVENT_ABI],
-            data: (log as any).data || '0x',
-            topics: [log.topic0, log.topic1, log.topic2, log.topic3].filter(Boolean) as any,
-          });
-
-          const transferData = decoded.args as { from: string; to: string; value: bigint };
-
-          // Get block timestamp - use current time as fallback since blocks might not always be included
-          const timestamp = (item as any).blocks?.[0]?.timestamp || Date.now();
-
-          transactions.push({
-            transactionHash: log.transaction_hash,
-            blockNumber: log.block_number,
-            from: transferData.from,
-            to: transferData.to,
-            value: transferData.value.toString(), // Convert BigInt to string for JSON serialization
-            timestamp: typeof timestamp === 'number' ? timestamp * 1000 : Date.now(), // Convert to milliseconds
-            chainId: chain.chainId,
-          });
-
-          // Mark as seen
-          seen.add(log.transaction_hash);
-        } catch (error) {
-          console.error('Error decoding log:', error);
-          // Continue processing other logs
-        }
-      }
-    }
-
-    // Cleanup old transactions periodically
-    if (Math.random() < 0.1) {
-      // 10% chance
-      cleanupSeenTransactions(chain.chainId);
-    }
-
-    console.log(`[${chain.name}] Processed ${transactions.length} new transactions, total seen: ${seen.size}`);
-
-    const result = {
+  return NextResponse.json(
+    {
       chain: chain.name,
       chainId: chain.chainId,
       transactions,
       count: transactions.length,
-      totalTransactions: seen.size,
-      ...(debug ? { debug: debugInfo } : {}),
-    };
-
-    return NextResponse.json(result);
-  } catch (error: any) {
-    console.error(`[${chain?.name || 'Unknown'}] Hypersync error:`, error);
-    debugInfo.error = error.message;
-    debugInfo.errorStack = error.stack;
-    return NextResponse.json({ 
-      error: error.message,
-      chain: chain?.name,
-      chainId: chain?.chainId,
-      debug: debugInfo 
-    }, { status: 500 });
-  }
+      totalTransactions: feed.total,
+      cursor: feed.cursor,
+    },
+    { headers: { 'Cache-Control': 'no-store' } }
+  );
 }
-
